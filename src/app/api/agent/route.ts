@@ -1,6 +1,12 @@
 import { NextResponse } from 'next/server';
 import { searchPrices, sortProducts } from '@/lib/priceApis';
-import { ProductResult, UserPreferences } from '@/lib/types';
+import { UserPreferences } from '@/lib/types';
+import {
+    isPuterServerConfigured,
+    chatWithToolsServer,
+    chatWithGrokServer,
+    GROK_MODELS
+} from '@/lib/puterServer';
 
 const SYSTEM_PROMPT = `You are a smart shopping assistant AI agent. Your job is to:
 1. Analyze product search results
@@ -20,7 +26,25 @@ Format your response with:
 - Alternative options with brief explanations
 - Any warnings about deals that seem too good to be true`;
 
-// AI Agent endpoint with tool calling
+const SEARCH_TOOL = {
+    type: 'function',
+    function: {
+        name: 'search_prices',
+        description: 'Search for product prices across multiple retailers',
+        parameters: {
+            type: 'object',
+            properties: {
+                query: {
+                    type: 'string',
+                    description: 'The product to search for'
+                }
+            },
+            required: ['query']
+        }
+    }
+};
+
+// AI Agent endpoint with Puter.js + Grok
 export async function POST(req: Request) {
     try {
         const { message, preferences } = await req.json();
@@ -29,65 +53,27 @@ export async function POST(req: Request) {
             return NextResponse.json({ error: 'Message is required' }, { status: 400 });
         }
 
-        const apiKey = process.env.XAI_API_KEY || process.env.OPENAI_API_KEY;
-        const useGrok = !!process.env.XAI_API_KEY;
-
-        // If no AI API key, use local processing
-        if (!apiKey) {
+        // Check if Puter is configured for server-side
+        if (!isPuterServerConfigured()) {
             return handleLocalProcessing(message, preferences);
         }
 
-        const baseUrl = useGrok
-            ? 'https://api.x.ai/v1/chat/completions'
-            : 'https://api.openai.com/v1/chat/completions';
+        // Step 1: Ask Grok to understand the query and decide on tool use
+        const initialResponse = await chatWithToolsServer(
+            [
+                { role: 'system', content: SYSTEM_PROMPT },
+                {
+                    role: 'user',
+                    content: `User preferences: ${JSON.stringify(preferences || {})}\n\nUser query: "${message}"`
+                }
+            ],
+            [SEARCH_TOOL],
+            GROK_MODELS.GROK_4_1_FAST
+        );
 
-        // Step 1: Ask AI to understand the query and decide on tool use
-        const initialResponse = await fetch(baseUrl, {
-            method: 'POST',
-            headers: {
-                'Authorization': `Bearer ${apiKey}`,
-                'Content-Type': 'application/json',
-            },
-            body: JSON.stringify({
-                model: useGrok ? 'grok-beta' : 'gpt-4o-mini',
-                messages: [
-                    { role: 'system', content: SYSTEM_PROMPT },
-                    {
-                        role: 'user',
-                        content: `User preferences: ${JSON.stringify(preferences || {})}\n\nUser query: "${message}"`
-                    }
-                ],
-                tools: [{
-                    type: 'function',
-                    function: {
-                        name: 'search_prices',
-                        description: 'Search for product prices across multiple retailers',
-                        parameters: {
-                            type: 'object',
-                            properties: {
-                                query: {
-                                    type: 'string',
-                                    description: 'The product to search for'
-                                }
-                            },
-                            required: ['query']
-                        }
-                    }
-                }],
-                tool_choice: 'auto'
-            }),
-        });
-
-        if (!initialResponse.ok) {
-            throw new Error('AI API request failed');
-        }
-
-        const data = await initialResponse.json();
-        const assistantMessage = data.choices[0].message;
-
-        // Step 2: If AI wants to use the search tool, execute it
-        if (assistantMessage.tool_calls) {
-            const toolCall = assistantMessage.tool_calls[0];
+        // Step 2: If Grok wants to use the search tool, execute it
+        if (initialResponse.tool_calls && initialResponse.tool_calls.length > 0) {
+            const toolCall = initialResponse.tool_calls[0];
             const args = JSON.parse(toolCall.function.arguments);
 
             // Execute the price search
@@ -95,44 +81,38 @@ export async function POST(req: Request) {
             const priority = preferences?.priority || 'best_value';
             const sortedProducts = sortProducts(products, priority);
 
-            // Step 3: Send results back to AI for analysis
-            const analysisResponse = await fetch(baseUrl, {
-                method: 'POST',
-                headers: {
-                    'Authorization': `Bearer ${apiKey}`,
-                    'Content-Type': 'application/json',
-                },
-                body: JSON.stringify({
-                    model: useGrok ? 'grok-beta' : 'gpt-4o-mini',
-                    messages: [
-                        { role: 'system', content: SYSTEM_PROMPT },
-                        {
-                            role: 'user',
-                            content: `User preferences: ${JSON.stringify(preferences || {})}\n\nUser query: "${message}"`
-                        },
-                        assistantMessage,
-                        {
-                            role: 'tool',
-                            tool_call_id: toolCall.id,
-                            content: JSON.stringify(sortedProducts.slice(0, 10))
-                        }
-                    ],
-                }),
-            });
-
-            const analysis = await analysisResponse.json();
+            // Step 3: Send results back to Grok for analysis
+            const analysisResponse = await chatWithToolsServer(
+                [
+                    { role: 'system', content: SYSTEM_PROMPT },
+                    {
+                        role: 'user',
+                        content: `User preferences: ${JSON.stringify(preferences || {})}\n\nUser query: "${message}"`
+                    },
+                    {
+                        role: 'assistant',
+                        content: initialResponse.content || ''
+                    },
+                    {
+                        role: 'tool',
+                        content: JSON.stringify(sortedProducts.slice(0, 10))
+                    }
+                ],
+                undefined,
+                GROK_MODELS.GROK_4_1_FAST
+            );
 
             return NextResponse.json({
                 products: sortedProducts,
-                analysis: analysis.choices[0].message.content,
+                analysis: analysisResponse.content,
                 totalResults: sortedProducts.length,
             });
         }
 
-        // If AI didn't use tools, return direct response
+        // If Grok didn't use tools, return direct response
         return NextResponse.json({
             products: [],
-            analysis: assistantMessage.content,
+            analysis: initialResponse.content,
             totalResults: 0,
         });
 
